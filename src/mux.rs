@@ -15,7 +15,20 @@ pub const MTU: usize = 65536;
 pub const HEADER_LEN: usize = 4;
 pub const MAX_PAYLOAD: usize = MTU - HEADER_LEN;
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Clone, Copy)]
+#[derive(
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Clone,
+    Copy,
+    derive_more::From,
+    derive_more::Into,
+)]
 pub struct StreamId(pub u16);
 
 #[derive(Debug, thiserror::Error)]
@@ -62,7 +75,19 @@ impl<W: AsyncWrite + Unpin> Clone for MuxWriter<W> {
     }
 }
 
+impl<W: AsyncWrite + Unpin> From<W> for MuxWriter<W> {
+    fn from(w: W) -> Self {
+        Self::new(w)
+    }
+}
+
 impl<W: AsyncWrite + Unpin> MuxWriter<W> {
+    pub fn new(w: W) -> Self {
+        Self {
+            w: Arc::new(tokio::sync::Mutex::new(w)),
+        }
+    }
+
     pub async fn send(&self, stream_id: StreamId, buf: impl AsRef<[u8]>) -> Result<(), MuxError> {
         let buf = buf.as_ref();
         if buf.len() > MAX_PAYLOAD {
@@ -96,6 +121,10 @@ pub struct MuxReader<R: AsyncRead + Unpin> {
 }
 
 impl<R: AsyncRead + Unpin> MuxReader<R> {
+    pub fn new(r: R) -> Self {
+        Self { r }
+    }
+
     pub async fn read(&mut self) -> std::io::Result<(StreamId, Bytes)> {
         // Decode header
         let header = self.r.read_u32().await?;
@@ -111,6 +140,12 @@ impl<R: AsyncRead + Unpin> MuxReader<R> {
         &'a mut self,
     ) -> impl Stream<Item = std::io::Result<(StreamId, Bytes)>> + 'a {
         futures::stream::unfold(self, |this| async move { Some((this.read().await, this)) })
+    }
+}
+
+impl<R: AsyncRead + Unpin> From<R> for MuxReader<R> {
+    fn from(r: R) -> Self {
+        Self::new(r)
     }
 }
 
@@ -169,8 +204,58 @@ impl Demux {
     }
 }
 
+/// Trait for generic callbacks that handle datagrams.
 pub trait DatagramHandler {
     /// Handle the provided datagram or error. Returns [`ControlFlow::Continue`] to signal
     /// continuation, and [`ControlFlow::Break`] to be removed from the stream handler.
     fn handle_datagram(&self, res: Result<Bytes, Arc<MuxError>>) -> ControlFlow<()>;
+}
+
+impl<F> DatagramHandler for F
+where
+    F: Fn(Result<Bytes, Arc<MuxError>>) -> ControlFlow<()>,
+{
+    fn handle_datagram(&self, res: Result<Bytes, Arc<MuxError>>) -> ControlFlow<()> {
+        self(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::test_util::setup_mux_layer_test;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_send_and_recv() {
+        // both sides implicitly send magic handshakes at each other
+        let mut harness = setup_mux_layer_test().await;
+
+        let dg = b"foobar";
+        harness.aw.send(StreamId(10), dg).await.unwrap();
+
+        let rc = harness.br.read().await.unwrap();
+        assert_eq!(rc, (StreamId(10), Bytes::copy_from_slice(dg)));
+    }
+
+    #[tokio::test]
+    async fn test_demux() {
+        let (dm, mut dmc) = Demux::new();
+
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = called.clone();
+        dmc.set_stream_callback(
+            StreamId(10),
+            Box::new(move |x: Result<Bytes, Arc<MuxError>>| {
+                called_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(x.unwrap(), Bytes::copy_from_slice(b"foobar"));
+                ControlFlow::Continue(())
+            }),
+        )
+        .await;
+
+        dm.handle_datagram(StreamId(10), Ok(Bytes::copy_from_slice(b"foobar")));
+    }
 }
